@@ -38,7 +38,7 @@ impl Event for Greet {
     }
 }
 
-struct Bye(mpsc::Sender<String>);
+struct Bye(mpsc::SyncSender<String>);
 impl Event for Bye {
     fn dispatch(&mut self, _env: &Env, _args: &[Value]) -> Result<()> {
         Ok(())
@@ -49,7 +49,7 @@ impl Event for Bye {
     }
 }
 
-let (tx, rx) = mpsc::channel();
+let (tx, rx) = mpsc::sync_channel(1);
 let d = Dispatcher::builder("main").cs().build();
 d.register("Greet", || Greet);
 d.register("Bye", move || Bye(tx.clone()));

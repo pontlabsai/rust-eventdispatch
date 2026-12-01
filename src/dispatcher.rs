@@ -540,13 +540,7 @@ impl Dispatcher {
             .as_str()
             .ok_or("item name is not a string")?;
         let (event, args) = self.inner.registry.create(name, &it[1..])?;
-        let id = self
-            .inner
-            .next_id
-            .fetch_update(AtOrd::SeqCst, AtOrd::SeqCst, |v| {
-                Some((v + 1) % MAX_EVENT_ID)
-            })
-            .unwrap();
+        let id = self.next_event_id();
         if !self.switch() {
             return Err("dispatch switch is off".into());
         }
@@ -557,6 +551,23 @@ impl Dispatcher {
             preempt: None,
         };
         Ok((event, env, args))
+    }
+
+    /// Reserves the next event id, modulo MAX_EVENT_ID.
+    fn next_event_id(&self) -> u32 {
+        let next = &self.inner.next_id;
+        let mut cur = next.load(AtOrd::SeqCst);
+        loop {
+            match next.compare_exchange_weak(
+                cur,
+                (cur + 1) % MAX_EVENT_ID,
+                AtOrd::SeqCst,
+                AtOrd::SeqCst,
+            ) {
+                Ok(id) => return id,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     fn spawn(&self, id: u32, f: impl FnOnce() + Send + 'static) -> Result<()> {
