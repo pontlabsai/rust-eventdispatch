@@ -1,0 +1,16 @@
+[package]
+name = "eventdispatch"
+version = "0.3.3"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0"
+description = "Events dispatched from a queue, each finish deciding what runs next. Clockless, thread-based, no async runtime."
+repository = "https://github.com/pontlabsai/rust-eventdispatch"
+homepage = "https://github.com/pontlabsai/rust-eventdispatch"
+readme = "README.md"
+keywords = ["event", "dispatch", "queue", "semaphore", "simulation"]
+categories = ["concurrency", "simulation"]
+exclude = ["spec/", ".github/"]
+
+[dependencies]
+serde_json = "1"
