@@ -6,127 +6,138 @@ dispatched on its own thread, and finished. Only an event's `finish`
 decides what is dispatched next.
 
 **eventdispatch spec v0.3: base, sim, recording.** Crate versions 0.3.x
-implement spec 0.3.
-
-Threads and channels from the standard library: no async runtime, so it
-works in any program, async or not. The one dependency is `serde_json`,
-because queue items are JSON values.
+implement spec 0.3. Threads from the standard library, no async runtime;
+queue items are JSON values (`serde_json`, the one dependency).
 
 ## Install
 
 1. **Package:** [`eventdispatch` on crates.io](https://crates.io/crates/eventdispatch) (Rust 1.70+).
 2. **Install:** `cargo add eventdispatch`.
-3. **Use:** `use eventdispatch::{item, Dispatcher, Env, Event, Result, Value};`.
-4. **Other languages:** [Python](https://github.com/pontlabsai/python-eventdispatch) · [ROS 2](https://github.com/pontlabsai/ros2_eventdispatch) · [Go](https://github.com/pontlabsai/go-eventdispatch) · [Kotlin](https://github.com/pontlabsai/kotlin-eventdispatch) · [TypeScript](https://github.com/pontlabsai/typescript-eventdispatch); all follow the [spec](https://github.com/pontlabsai/eventdispatch-spec).
+3. **Use:** `use eventdispatch::{bind, item, Blackboard, Event, EventType, Trunk, TrunkExt, CSBQCVED};`.
+4. **Other languages:** [Python](https://github.com/pontlabsai/python-eventdispatch) · [ROS 2](https://github.com/pontlabsai/ros2_eventdispatch) · [Go](https://github.com/pontlabsai/go-eventdispatch) · [Kotlin](https://github.com/pontlabsai/kotlin-eventdispatch) · [TypeScript](https://github.com/pontlabsai/typescript-eventdispatch) · [C++](https://github.com/pontlabsai/cpp-eventdispatch); all follow the [spec](https://github.com/pontlabsai/eventdispatch-spec).
+
+## The trunk
+
+The same chain, names and hooks as python-eventdispatch
+([spec: trunk](https://github.com/pontlabsai/eventdispatch-spec/blob/main/spec/trunk.md)):
+
+| Level | Extends | Adds |
+|---|---|---|
+| `EventDispatch` | | dispatch / finish, event ids, the dispatch switch |
+| `BlackboardQueueCVED` | `EventDispatch` | `<name>_queue` and the drain loop, `run` |
+| `CSBQCVED` | `BlackboardQueueCVED` | CSWait / CSRelease and the CS gate |
+| `SimClockCSBQCVED` | `CSBQCVED` | the simulated clock |
+| `SimClockRecordingDispatch` | `SimClockCSBQCVED` | records, on the sim clock |
+| `WallClockRecordingDispatch` | `CSBQCVED` | records, on the wall clock |
+
+Every level implements the `Trunk` trait, whose methods are the
+reference's hooks: `dispatch`, `dispatch_finish`, `reserve_event_id`,
+`idle`, `prior_cb`, `drain`, `do_dispatch`, `post_cb`, `after_drain`,
+`step_world`, `cancel`, `now`. Rust has no inheritance, so each level holds
+the level it extends, and a hook it does not define goes to that level.
+Build a level, or your own branch of one, with `bind`.
 
 ## Example
 
 ```rust
-use std::sync::mpsc;
-use eventdispatch::{item, Dispatcher, Env, Event, Result, Value};
+use std::sync::{mpsc, Arc, Mutex};
+use eventdispatch::{bind, item, Blackboard, Event, EventType, Result, Trunk, TrunkExt, Value, CSBQCVED};
 
-// Greet prints, then hands off to the next event.
-struct Greet;
+// Greet logs, then hands off to Bye.
+struct Greet(u32);
+impl EventType for Greet {
+    fn new(event_id: u32, _blackboard: Arc<Blackboard>) -> Self { Greet(event_id) }
+}
 impl Event for Greet {
-    fn dispatch(&mut self, _env: &Env, args: &[Value]) -> Result<()> {
+    fn get_id(&self) -> u32 { self.0 }
+    fn dispatch(&mut self, _ed: &dyn Trunk, args: &[Value]) -> Result<Option<f64>> {
         println!("hello, {}", args[0].as_str().unwrap_or_default());
-        Ok(())
+        Ok(None)
     }
-    fn finish(&mut self, env: &Env, args: &[Value]) -> Result<()> {
-        env.enqueue([item!("Bye", args[0])]);
+    fn finish(&mut self, ed: &dyn Trunk, args: &[Value]) -> Result<()> {
+        ed.enqueue([item!("Bye", args[0])]);
         Ok(())
     }
 }
 
-struct Bye(mpsc::SyncSender<String>);
+// Bye reports to whoever left a channel on the blackboard.
+struct Bye(u32);
+impl EventType for Bye {
+    fn new(event_id: u32, _blackboard: Arc<Blackboard>) -> Self { Bye(event_id) }
+}
 impl Event for Bye {
-    fn dispatch(&mut self, _env: &Env, _args: &[Value]) -> Result<()> {
-        Ok(())
-    }
-    fn finish(&mut self, _env: &Env, args: &[Value]) -> Result<()> {
-        self.0.send(format!("bye, {}", args[0].as_str().unwrap_or_default()))?;
+    fn get_id(&self) -> u32 { self.0 }
+    fn dispatch(&mut self, _: &dyn Trunk, _: &[Value]) -> Result<Option<f64>> { Ok(None) }
+    fn finish(&mut self, ed: &dyn Trunk, args: &[Value]) -> Result<()> {
+        let tx = ed.blackboard().get::<Mutex<mpsc::Sender<String>>>("done").unwrap();
+        tx.lock().unwrap().send(format!("bye, {}", args[0].as_str().unwrap_or_default()))?;
         Ok(())
     }
 }
 
-let (tx, rx) = mpsc::sync_channel(1);
-let d = Dispatcher::builder("main").cs().build();
-d.register("Greet", || Greet);
-d.register("Bye", move || Bye(tx.clone()));
-d.start();
+let bb = Blackboard::new();
+bb.register::<Greet>("Greet");                 // the blackboard is the registry
+bb.register::<Bye>("Bye");
+let (tx, rx) = mpsc::channel::<String>();
+bb.set("done", Mutex::new(tx));
+
+let ed = bind(CSBQCVED::new(bb.clone(), "main"));
+let running = ed.start();                      // run() on a thread
 
 // waits for a round of "a" and "b", then runs Greet
-d.enqueue([item!("CSWait", "a,b", "main", "Greet", "world")]);
-d.enqueue([item!("CSRelease", "a,b", 0, 0)]);
+ed.enqueue([item!("CSWait", "a,b", "main", "Greet", "world")]);
+ed.enqueue([item!("CSRelease", "a,b", 0, 0)]);
 
 assert_eq!(rx.recv().unwrap(), "bye, world");
-d.stop();
-d.join();
+ed.stop();
+running.join().unwrap();
 ```
 
-## Concepts
+## A branch
 
-1. **Item**: `Vec<Value>` of `[name, arg1, ...]` (JSON values); `item!(name, args...)` builds one.
-2. **Event**: `dispatch(env, args)` does the work on the event's own thread;
-   `finish(env, args)` runs when it returns and enqueues what is next.
-   An error or panic in `dispatch` releases the event without `finish`;
-   one in `finish` is logged and the dispatcher carries on.
-3. **Dispatcher**: `Dispatcher::new(name)` or `Dispatcher::builder(name)`; then `register`,
-   `start`, `enqueue`, `stop`, `join`. While `set_switch(false)` is in effect, items are dropped.
-4. **CS** (`.cs()`): `CSWait` holds a pending item until every one of its
-   lefts has been released by `CSRelease`. `clear_cs_waits(None)` releases
-   waits without their pending items.
-5. **Clockless**: nothing in the base profile waits on a timer.
+Extend any level by holding it and overriding hooks; the level's own
+version is `self.base().hook(...)`, the reference's `super()`:
+
+```rust
+use std::any::Any;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use eventdispatch::{bind, Blackboard, Item, Trunk, CSBQCVED};
+
+/// A CS dispatch that counts its drain cycles.
+struct Counted {
+    inner: CSBQCVED,
+    cycles: AtomicUsize,
+}
+
+impl Trunk for Counted {
+    fn base(&self) -> &dyn Trunk { &self.inner }
+    fn as_any(&self) -> &dyn Any { self }
+
+    fn post_cb(&self, blackboard: &Blackboard, queue: &mut Vec<Item>) {
+        self.cycles.fetch_add(1, Ordering::SeqCst);
+        self.base().post_cb(blackboard, queue) // super().post_cb(...)
+    }
+}
+
+let ed = bind(Counted { inner: CSBQCVED::new(Blackboard::new(), "main"), cycles: AtomicUsize::new(0) });
+assert!(ed.cs_state().is_some()); // everything else is CSBQCVED's
+```
 
 ## Sim clock
 
-`.sim()` runs events on a simulated clock that moves only when an event
-completes. An event's `quote` returns its duration; its `finish` runs at
-completion time, in completion-time order with ties in quote order, so a
-run is deterministic.
-
-```rust
-use std::sync::{Arc, Mutex};
-use eventdispatch::{item, Dispatcher, Env, Event, Result, Value};
-
-struct Move(Arc<Mutex<Vec<String>>>);
-impl Event for Move {
-    fn dispatch(&mut self, _: &Env, _: &[Value]) -> Result<()> { Ok(()) }
-    fn quote(&mut self, _: &Env, args: &[Value]) -> Result<f64> {
-        Ok(args[1].as_f64().unwrap())
-    }
-    fn finish(&mut self, env: &Env, args: &[Value]) -> Result<()> {
-        self.0.lock().unwrap().push(format!("{}@{}", args[0].as_str().unwrap(), env.now().unwrap()));
-        Ok(())
-    }
-}
-
-let seen = Arc::new(Mutex::new(Vec::new()));
-let sim = Dispatcher::builder("sim").sim().build();
-let s = seen.clone();
-sim.register("Move", move || Move(s.clone()));
-sim.start();
-sim.enqueue([item!("Move", "a", 3), item!("Move", "b", 1)]);
-while sim.queue_len() + sim.scheduled_events() + sim.live_events() > 0 || seen.lock().unwrap().len() < 2 {
-    std::thread::sleep(std::time::Duration::from_millis(1));
-}
-assert_eq!(*seen.lock().unwrap(), ["b@1", "a@3"]);
-sim.stop();
-```
-
-`cancel(event_id)` removes a scheduled completion. `.step_world(f)` attaches
-an engine that steps its world before each completion.
+`SimClockCSBQCVED` runs events on a simulated clock that moves only when an
+event completes. On it, an event's `dispatch` returns its duration
+(`Some(d)`) and `finish` runs at completion time, in completion-time order
+with ties in quote order, so a run is deterministic. A branch that steps
+an engine overrides `step_world(from, to)` (and `engine_attached`).
 
 ## Recording
 
-Implement `RecordingEvent` and register it with `register_recording`:
-`quote` returns the duration, `run_outcome` does the work and returns the
-outcome, and `wake` marks records that need attention. Build the
-dispatcher with `.sim_recording()` or `.wall_recording()`; a record per
-completion is written to `recordings()`, and `take()` returns everything
-buffered. On the wall clock, `cancel(event_id)` asks the event to stop
-(`env.wait_preempt`, `env.preempt_requested`), and its PREEMPTED record is
-written when it returns.
+Implement `RecordingEvent` too (`run_outcome`, `on_preempt`, `wake`,
+`actual_duration`, `preempt`), with `as_recording` returning `Some(self)`
+and `deserialize` set to `recording_deserialize`. `SimClockRecordingDispatch`
+and `WallClockRecordingDispatch` write a record per completion to the
+`recordings` key on the blackboard (a `RecordingLog`).
 
 ## Tests
 

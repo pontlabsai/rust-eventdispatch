@@ -1,5 +1,6 @@
 //! Runs the eventdispatch-spec conformance scenarios (spec/ submodule,
-//! conformance/README.md). Profiles: queue, cs, sim, recording.
+//! conformance/README.md). Profiles: queue, cs, sim, recording, with the
+//! trunk branches of fixtures.md#branches.
 //!
 //! Environment: ED_SPEC (spec checkout, default ./spec), ED_STRESS (runs per
 //! scenario with random delays at every hand-off), ED_SEED, ED_MAXDELAY
@@ -8,13 +9,18 @@
 //!   cargo test --test conformance -- --nocapture
 //!   ED_STRESS=10 ED_SEED=1 cargo test --release --test conformance -- --nocapture
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eventdispatch::{
-    handoff, loggers, Dispatcher, Env, Event, Notes, RecordingEvent, Result, Value,
+    bind, handoff, loggers, recording_deserialize, Blackboard, BlackboardQueueCVED, Event,
+    EventDispatch, EventType, Item, Notes, Preempt, RecordingEvent, RecordingLog, Result,
+    SimClockCSBQCVED, SimClockRecordingDispatch, Trunk, TrunkExt, Value,
+    WallClockRecordingDispatch, CSBQCVED,
 };
 use serde_json::json;
 
@@ -129,186 +135,303 @@ fn fail(msg: &str) -> eventdispatch::Error {
     msg.to_string().into()
 }
 
-struct Fx {
-    w: Arc<World>,
-    kind: &'static str,
+// -- fixture events: registered types that find the world on the blackboard --
+
+fn world(bb: &Blackboard) -> Arc<World> {
+    bb.get::<World>("fx_world")
+        .expect("fx_world on the blackboard")
 }
 
-impl Event for Fx {
-    fn dispatch(&mut self, env: &Env, a: &[Value]) -> Result<()> {
-        jitter();
-        match self.kind {
-            "FxId" => {}
-            "FxFail" => {
-                self.w.add(json!(["dispatch", a[0]]));
-                return Err(fail("FxFail: dispatch error (expected)"));
-            }
-            "FxLatch" => {
-                self.w.add(json!(["dispatch", a[0]]));
-                let l = self.w.latch(&key_of(&a[1]));
-                let mut open = l.open.lock().unwrap();
-                while !*open {
-                    open = l.cv.wait(open).unwrap();
-                }
-            }
-            "FxSwitchOff" => {
-                self.w.add(json!(["dispatch", a[0]]));
-                env.dispatcher().set_switch(false);
-            }
-            _ => self.w.add(json!(["dispatch", a[0]])),
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self, env: &Env, a: &[Value]) -> Result<()> {
-        jitter();
-        let now = || json!(env.now().unwrap_or(0.0));
-        match self.kind {
-            "FxThen" => {
-                self.w.add(json!(["finish", a[0]]));
-                env.enqueue(items(&a[1..]));
-            }
-            "FxId" => self.w.add(json!(["id", a[0], env.id()])),
-            "FxFinishFail" => {
-                env.enqueue(items(&a[1..]));
-                self.w.add(json!(["finish", a[0]]));
-                return Err(fail("FxFinishFail: finish error (expected)"));
-            }
-            "FxSim" => {
-                self.w.add(json!(["finish", a[0], now()]));
-                env.enqueue(items(&a[2..]));
-            }
-            "FxSimCancel" => {
-                self.w.add(json!(["finish", a[0], now()]));
-                env.dispatcher()
-                    .cancel(a[2].as_u64().unwrap_or(u64::MAX) as u32);
-            }
-            "FxSimFinishFail" => {
-                self.w.add(json!(["finish", a[0], now()]));
-                return Err(fail("FxSimFinishFail: finish error (expected)"));
-            }
-            _ => self.w.add(json!(["finish", a[0]])),
-        }
-        Ok(())
-    }
-
-    // sim events quote synchronously: no delay here
-    fn quote(&mut self, _env: &Env, a: &[Value]) -> Result<f64> {
-        a.get(1)
-            .and_then(Value::as_f64)
-            .ok_or_else(|| fail("no duration"))
-    }
-}
-
-struct FxRec {
-    w: Arc<World>,
-    kind: &'static str,
-    wake: bool,
-    actual: Option<f64>,
-}
-
-impl RecordingEvent for FxRec {
-    fn quote(&mut self, _env: &Env, a: &[Value]) -> Result<f64> {
-        match self.kind {
-            "FxRecPing" => Ok(1.0),
-            _ => a
+fn plain_dispatch(kind: &str, w: &World, ed: &dyn Trunk, a: &[Value]) -> Result<Option<f64>> {
+    match kind {
+        "FxSim" | "FxSimCancel" | "FxSimFinishFail" => {
+            // sim events quote synchronously: no delay here
+            return a
                 .get(1)
                 .and_then(Value::as_f64)
-                .ok_or_else(|| fail("no duration")),
+                .map(Some)
+                .ok_or_else(|| fail("no duration"));
         }
+        _ => {}
     }
-
-    fn run_outcome(&mut self, env: &Env, a: &[Value]) -> Result<Value> {
-        match self.kind {
-            "FxRec" => {
-                jitter();
-                self.wake = a[3].as_bool().unwrap_or(true);
-                self.actual = a.get(4).and_then(Value::as_f64);
-                Ok(a[2].clone())
-            }
-            "FxRecPing" => {
-                jitter();
-                Ok(json!("PONG"))
-            }
-            "FxRecFail" => {
-                jitter();
-                Err(fail("FxRecFail: run_outcome error (expected)"))
-            }
-            "FxRecWall" => {
-                jitter();
-                self.wake = a[2].as_bool().unwrap_or(true);
-                Ok(a[1].clone())
-            }
-            "FxRecWallWait" => {
-                self.w.add(json!(["dispatch", a[0]]));
-                env.wait_preempt(None);
-                jitter();
-                Ok(json!("STOPPED"))
-            }
-            k => Err(fail(&format!("unknown recording fixture {k}"))),
-        }
-    }
-
-    fn wake(&self) -> bool {
-        self.wake
-    }
-
-    fn actual_duration(&self) -> Option<f64> {
-        self.actual
-    }
-
-    fn on_preempt(&mut self, _env: &Env) -> Option<Notes> {
-        if self.kind != "FxRecWallWait" {
-            return None;
-        }
-        self.wake = false;
-        json!({"note": "stopped"}).as_object().cloned()
-    }
-}
-
-fn register_fixtures(d: &Dispatcher, w: &Arc<World>) {
-    for kind in [
-        "FxLog",
-        "FxThen",
-        "FxId",
-        "FxFail",
-        "FxLatch",
-        "FxSwitchOff",
-        "FxFinishFail",
-        "FxSim",
-        "FxSimCancel",
-        "FxSimFinishFail",
-    ] {
-        let w = w.clone();
-        d.register(kind, move || Fx { w: w.clone(), kind });
-    }
-    for kind in [
-        "FxRec",
-        "FxRecPing",
-        "FxRecFail",
-        "FxRecWall",
-        "FxRecWallWait",
-    ] {
-        let w = w.clone();
-        d.register_recording(kind, move || FxRec {
-            w: w.clone(),
-            kind,
-            wake: true,
-            actual: None,
-        });
-    }
-}
-
-fn make_dispatcher(kind: &str) -> Dispatcher {
-    let b = Dispatcher::builder("fx").logger(loggers::discard());
+    jitter();
     match kind {
-        "queue" => b.build(),
-        "cs" => b.cs().build(),
-        "sim" => b.sim().build(),
-        "sim-recording" => b.sim_recording().build(),
-        "wall-recording" => b.wall_recording().build(),
-        other => panic!("unknown dispatch {other}"),
+        "FxId" => {}
+        "FxFail" => {
+            w.add(json!(["dispatch", a[0]]));
+            return Err(fail("FxFail: dispatch error (expected)"));
+        }
+        "FxLatch" => {
+            w.add(json!(["dispatch", a[0]]));
+            let l = w.latch(&key_of(&a[1]));
+            let mut open = l.open.lock().unwrap();
+            while !*open {
+                open = l.cv.wait(open).unwrap();
+            }
+        }
+        "FxSwitchOff" => {
+            w.add(json!(["dispatch", a[0]]));
+            ed.set_switch(false);
+        }
+        _ => w.add(json!(["dispatch", a[0]])),
     }
+    Ok(None)
+}
+
+fn plain_finish(kind: &str, w: &World, ed: &dyn Trunk, id: u32, a: &[Value]) -> Result<()> {
+    jitter();
+    let now = || json!(ed.now().unwrap_or(0.0));
+    match kind {
+        "FxThen" => {
+            w.add(json!(["finish", a[0]]));
+            ed.enqueue(items(&a[1..]));
+        }
+        "FxId" => w.add(json!(["id", a[0], id])),
+        "FxFinishFail" => {
+            ed.enqueue(items(&a[1..]));
+            w.add(json!(["finish", a[0]]));
+            return Err(fail("FxFinishFail: finish error (expected)"));
+        }
+        "FxSim" => {
+            w.add(json!(["finish", a[0], now()]));
+            ed.enqueue(items(&a[2..]));
+        }
+        "FxSimCancel" => {
+            w.add(json!(["finish", a[0], now()]));
+            ed.cancel(a[2].as_u64().unwrap_or(u64::MAX) as u32);
+        }
+        "FxSimFinishFail" => {
+            w.add(json!(["finish", a[0], now()]));
+            return Err(fail("FxSimFinishFail: finish error (expected)"));
+        }
+        _ => w.add(json!(["finish", a[0]])),
+    }
+    Ok(())
+}
+
+macro_rules! plain_fixture {
+    ($($t:ident),*) => {$(
+        struct $t { id: u32, w: Arc<World> }
+        impl EventType for $t {
+            fn new(id: u32, bb: Arc<Blackboard>) -> Self { $t { id, w: world(&bb) } }
+        }
+        impl Event for $t {
+            fn get_id(&self) -> u32 { self.id }
+            fn dispatch(&mut self, ed: &dyn Trunk, a: &[Value]) -> Result<Option<f64>> {
+                plain_dispatch(stringify!($t), &self.w, ed, a)
+            }
+            fn finish(&mut self, ed: &dyn Trunk, a: &[Value]) -> Result<()> {
+                plain_finish(stringify!($t), &self.w, ed, self.id, a)
+            }
+        }
+    )*};
+}
+plain_fixture!(
+    FxLog,
+    FxThen,
+    FxId,
+    FxFail,
+    FxLatch,
+    FxSwitchOff,
+    FxFinishFail,
+    FxSim,
+    FxSimCancel,
+    FxSimFinishFail
+);
+
+macro_rules! rec_fixture {
+    ($($t:ident),*) => {$(
+        struct $t { id: u32, w: Arc<World>, wake: bool, actual: Option<f64>, preempt: Arc<Preempt> }
+        impl EventType for $t {
+            fn new(id: u32, bb: Arc<Blackboard>) -> Self {
+                $t { id, w: world(&bb), wake: true, actual: None, preempt: Arc::default() }
+            }
+            fn deserialize(ed: &dyn Trunk, bb: &Blackboard, tokens: &[Value]) -> Result<(u32, Vec<Value>)> {
+                recording_deserialize(ed, bb, tokens)
+            }
+        }
+        impl Event for $t {
+            fn get_id(&self) -> u32 { self.id }
+            fn dispatch(&mut self, _: &dyn Trunk, a: &[Value]) -> Result<Option<f64>> {
+                Ok(match stringify!($t) {
+                    "FxRecPing" => Some(1.0),
+                    "FxRecWall" | "FxRecWallWait" => None,
+                    _ => a.get(1).and_then(Value::as_f64),
+                })
+            }
+            fn finish(&mut self, ed: &dyn Trunk, a: &[Value]) -> Result<()> {
+                self.run_outcome(ed, a).map(|_| ())
+            }
+            fn as_recording(&mut self) -> Option<&mut dyn RecordingEvent> { Some(self) }
+        }
+        impl RecordingEvent for $t {
+            fn run_outcome(&mut self, _: &dyn Trunk, a: &[Value]) -> Result<Value> {
+                match stringify!($t) {
+                    "FxRec" => {
+                        jitter();
+                        self.wake = a[3].as_bool().unwrap_or(true);
+                        self.actual = a.get(4).and_then(Value::as_f64);
+                        Ok(a[2].clone())
+                    }
+                    "FxRecPing" => { jitter(); Ok(json!("PONG")) }
+                    "FxRecFail" => { jitter(); Err(fail("FxRecFail: run_outcome error (expected)")) }
+                    "FxRecWall" => {
+                        jitter();
+                        self.wake = a[2].as_bool().unwrap_or(true);
+                        Ok(a[1].clone())
+                    }
+                    _ => {
+                        self.w.add(json!(["dispatch", a[0]]));
+                        self.preempt.wait_preempt(None);
+                        jitter();
+                        Ok(json!("STOPPED"))
+                    }
+                }
+            }
+            fn wake(&self) -> bool { self.wake }
+            fn actual_duration(&self) -> Option<f64> { self.actual }
+            fn on_preempt(&mut self, _: &dyn Trunk) -> Option<Notes> {
+                if stringify!($t) != "FxRecWallWait" { return None; }
+                self.wake = false;
+                json!({"note": "stopped"}).as_object().cloned()
+            }
+            fn preempt(&self) -> Arc<Preempt> { self.preempt.clone() }
+        }
+    )*};
+}
+rec_fixture!(FxRec, FxRecPing, FxRecFail, FxRecWall, FxRecWallWait);
+
+fn register_fixtures(bb: &Blackboard) {
+    bb.register::<FxLog>("FxLog");
+    bb.register::<FxThen>("FxThen");
+    bb.register::<FxId>("FxId");
+    bb.register::<FxFail>("FxFail");
+    bb.register::<FxLatch>("FxLatch");
+    bb.register::<FxSwitchOff>("FxSwitchOff");
+    bb.register::<FxFinishFail>("FxFinishFail");
+    bb.register::<FxSim>("FxSim");
+    bb.register::<FxSimCancel>("FxSimCancel");
+    bb.register::<FxSimFinishFail>("FxSimFinishFail");
+    bb.register::<FxRec>("FxRec");
+    bb.register::<FxRecPing>("FxRecPing");
+    bb.register::<FxRecFail>("FxRecFail");
+    bb.register::<FxRecWall>("FxRecWall");
+    bb.register::<FxRecWallWait>("FxRecWallWait");
+}
+
+// -- branches of trunk levels (fixtures.md#branches) ----------------------
+
+struct QueueGateOnce {
+    inner: BlackboardQueueCVED,
+    closed_once: AtomicBool,
+}
+
+impl Trunk for QueueGateOnce {
+    fn base(&self) -> &dyn Trunk {
+        &self.inner
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn prior_cb(&self, bb: &Blackboard, queue: &mut Vec<Item>) -> bool {
+        if !self.closed_once.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.base().prior_cb(bb, queue)
+    }
+    fn post_cb(&self, bb: &Blackboard, _: &mut Vec<Item>) {
+        world(bb).add(json!(["post_cb"]));
+    }
+    fn after_drain(&self, bb: &Blackboard, gate_open: bool) {
+        world(bb).add(json!(["after_drain", gate_open]));
+    }
+}
+
+struct QueueRouted {
+    inner: BlackboardQueueCVED,
+}
+
+impl Trunk for QueueRouted {
+    fn base(&self) -> &dyn Trunk {
+        &self.inner
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn do_dispatch(&self, bb: &Blackboard, mut item: Item) -> bool {
+        if item.first().and_then(Value::as_str) == Some("FxAlias") {
+            item[0] = json!("FxLog");
+        }
+        self.base().do_dispatch(bb, item)
+    }
+}
+
+struct CSTraced {
+    inner: CSBQCVED,
+}
+
+impl Trunk for CSTraced {
+    fn base(&self) -> &dyn Trunk {
+        &self.inner
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn prior_cb(&self, bb: &Blackboard, queue: &mut Vec<Item>) -> bool {
+        world(bb).add(json!(["prior_cb"]));
+        self.base().prior_cb(bb, queue)
+    }
+}
+
+struct SimStepped {
+    inner: SimClockCSBQCVED,
+}
+
+impl Trunk for SimStepped {
+    fn base(&self) -> &dyn Trunk {
+        &self.inner
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn step_world(&self, from: f64, to: f64) {
+        world(self.core().blackboard()).add(json!(["step", from, to]));
+    }
+    fn engine_attached(&self) -> bool {
+        true
+    }
+}
+
+fn make_dispatch(kind: &str, bb: &Arc<Blackboard>) -> Arc<dyn Trunk> {
+    let b = || bb.clone();
+    let ed: Arc<dyn Trunk> = match kind {
+        "core" => bind(EventDispatch::new(b(), "fx_dispatch")),
+        "queue" => bind(BlackboardQueueCVED::new(b(), "fx")),
+        "cs" => bind(CSBQCVED::new(b(), "fx")),
+        "sim" => bind(SimClockCSBQCVED::new(b(), "fx")),
+        "sim-recording" => bind(SimClockRecordingDispatch::new(b(), "fx")),
+        "wall-recording" => bind(WallClockRecordingDispatch::new(b(), "fx")),
+        "queue-gate-once" => bind(QueueGateOnce {
+            inner: BlackboardQueueCVED::new(b(), "fx"),
+            closed_once: AtomicBool::new(false),
+        }),
+        "queue-routed" => bind(QueueRouted {
+            inner: BlackboardQueueCVED::new(b(), "fx"),
+        }),
+        "cs-traced" => bind(CSTraced {
+            inner: CSBQCVED::new(b(), "fx"),
+        }),
+        "sim-stepped" => bind(SimStepped {
+            inner: SimClockCSBQCVED::new(b(), "fx"),
+        }),
+        other => panic!("unknown dispatch {other}"),
+    };
+    ed.set_logger(loggers::discard());
+    ed
+}
+
+fn wall_of(ed: &dyn Trunk) -> Option<&WallClockRecordingDispatch> {
+    ed.as_any().downcast_ref::<WallClockRecordingDispatch>()
 }
 
 // -- expectations ---------------------------------------------------------
@@ -434,17 +557,24 @@ fn check_records(records: &[Value], exp: &Value) -> Option<String> {
 // -- dispatch scenarios --------------------------------------------------
 
 fn run_dispatch(sc: &Value) -> Option<String> {
+    let bb = Blackboard::new();
     let w = Arc::new(World::default());
-    let d = make_dispatcher(sc["dispatch"].as_str().unwrap());
-    register_fixtures(&d, &w);
-    let records = || d.recordings().map(|r| r.snapshot()).unwrap_or_default();
+    bb.set_arc("fx_world", w.clone());
+    register_fixtures(&bb);
+    let kind = sc["dispatch"].as_str().unwrap();
+    let ed = make_dispatch(kind, &bb);
+    let records = || {
+        bb.get::<RecordingLog>("recordings")
+            .map(|r| r.snapshot())
+            .unwrap_or_default()
+    };
     let signature = || {
         (
-            d.queue_len(),
+            ed.queue_len(),
             w.snapshot().len(),
             records().len(),
-            d.live_events(),
-            d.scheduled_events(),
+            ed.live_events(),
+            ed.scheduled_events(),
         )
     };
     let settle = || -> Option<String> {
@@ -455,7 +585,7 @@ fn run_dispatch(sc: &Value) -> Option<String> {
             let sig = signature();
             stable = if sig == last { stable + 1 } else { 0 };
             last = sig;
-            if stable >= 15 && d.queue_len() == 0 {
+            if stable >= 15 && ed.queue_len() == 0 {
                 return None;
             }
         }
@@ -466,19 +596,30 @@ fn run_dispatch(sc: &Value) -> Option<String> {
     let step = |st: &Value| -> Option<String> {
         jitter();
         match st["op"].as_str().unwrap() {
-            "inject" => d.enqueue(
+            "inject" => ed.enqueue(
                 st["items"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .map(|i| i.as_array().unwrap().clone()),
             ),
+            "dispatch_direct" => {
+                let item = st["item"].as_array().unwrap();
+                let entry = bb.event_type(item[0].as_str().unwrap()).unwrap();
+                match (entry.deserialize)(&*ed, &bb, &item[1..]) {
+                    Ok((id, args)) => {
+                        let _ = ed.dispatch((entry.construct)(id, bb.clone()), args);
+                        // refused: switch off
+                    }
+                    Err(e) => return Some(format!("deserialize failed: {e}")),
+                }
+            }
             "settle" => return settle(),
             "release_latch" => w.open(&key_of(&st["key"])),
-            "switch" => d.set_switch(st["on"].as_bool().unwrap()),
-            "clear_cs_waits" => d.clear_cs_waits(st.get("key").and_then(Value::as_str)),
+            "switch" => ed.set_switch(st["on"].as_bool().unwrap()),
+            "clear_cs_waits" => ed.clear_cs_waits(&bb, st.get("key").and_then(Value::as_str)),
             "cancel" => {
-                d.cancel(st["event_id"].as_u64().unwrap() as u32);
+                ed.cancel(st["event_id"].as_u64().unwrap() as u32);
             }
             "expect" => {
                 if let Some(t) = st.get("trace") {
@@ -494,7 +635,7 @@ fn run_dispatch(sc: &Value) -> Option<String> {
         }
         None
     };
-    d.start();
+    let handle = (kind != "core").then(|| ed.start());
     let mut err = None;
     for st in sc["steps"].as_array().unwrap() {
         err = step(st);
@@ -504,17 +645,21 @@ fn run_dispatch(sc: &Value) -> Option<String> {
     }
     // teardown
     w.open_all();
-    d.clear_cs_waits(None);
-    for id in d.running_recordings() {
-        d.cancel(id);
+    ed.clear_cs_waits(&bb, None);
+    if let Some(wall) = wall_of(&*ed) {
+        for id in wall.running_recordings() {
+            wall.cancel(id);
+        }
     }
-    d.stop();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !d.is_stopped() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if err.is_none() && !d.is_stopped() {
-        err = Some("dispatcher did not stop".into());
+    ed.stop();
+    if let Some(h) = handle {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !h.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if err.is_none() && !h.is_finished() {
+            err = Some("dispatch did not stop".into());
+        }
     }
     err
 }

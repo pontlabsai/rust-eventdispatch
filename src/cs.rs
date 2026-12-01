@@ -1,17 +1,22 @@
-//! CSWait and CSRelease (spec cs.md), and the CS gate (spec queue.md#cs-gate).
+//! The CS level (spec trunk.md#csbqcved, cs.md): `CSBQCVED`, `CSWait`,
+//! `CSRelease`.
 
-use std::cell::Cell;
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::dispatcher::Dispatcher;
-use crate::event::{handoff, Env, Event, Item, Result};
+use crate::event::{handoff, Blackboard, Event, EventType, Item, Level, Result};
 use crate::semaphore::CompositeSemaphore;
+use crate::trunk::{queue_do_dispatch, BlackboardQueueCVED, Trunk, TrunkExt};
 
 /// The status a cleared CS wait is released with; its CSWait enqueues nothing (spec cs.md#clear).
 pub const CLEARED_STATUS: i64 = -1;
+
+/// The blackboard key of the CS state (the reference's `volatile`).
+pub const VOLATILE_KEY: &str = "volatile";
 
 /// Normalizes a lefts string: split on `,`, deduplicated, sorted (spec cs.md#lefts).
 /// Returns the lefts and the identifier.
@@ -25,17 +30,18 @@ pub fn parse_lefts(s: &str) -> (Vec<String>, String) {
 
 #[derive(Default)]
 struct Inner {
-    registry: HashMap<String, Arc<CompositeSemaphore>>, // left -> semaphore
+    registry: HashMap<String, Arc<CompositeSemaphore>>, // left -> semaphore (cs_registry)
     users: HashMap<usize, usize>,                       // CSWaits using each semaphore (by address)
-    ids: HashSet<String>,                               // identifiers of live CSWaits
-    pending: HashMap<String, usize>,                    // dispatched CSWaits not yet waiting
+    ids: HashSet<String>,                               // identifiers of live CSWaits (cs_set)
+    pending: HashMap<String, usize>, // dispatched CSWaits not yet waiting (cs_pending)
 }
 
-/// A dispatcher's CS registry.
+/// The CS registry, kept on the blackboard under [`VOLATILE_KEY`] and
+/// shared by every CS dispatch on that blackboard.
 #[derive(Default)]
-pub(crate) struct CsState {
+pub struct CsState {
     inner: Mutex<Inner>,
-    changed: Condvar,
+    changed: Condvar, // cs_cv
 }
 
 impl CsState {
@@ -53,27 +59,32 @@ impl CsState {
         self.changed.notify_all();
     }
 
-    /// Takes the batch's CSWaits out, rejects overlapping ones and
-    /// dispatches the rest. Returns the accepted identifiers and the
-    /// remaining items.
-    pub(crate) fn dispatch_waits(
+    /// The CS partition (the reference's `_dispatch_cs_waits`): takes the
+    /// queue's CSWaits out, rejects overlapping ones, and dispatches the
+    /// rest on the threaded vehicle (the queue level's `do_dispatch`,
+    /// never an override). Returns the accepted identifiers.
+    pub fn dispatch_cs_waits(
         &self,
-        d: &Dispatcher,
-        batch: Vec<Item>,
-    ) -> (Vec<String>, Vec<Item>) {
+        this: &dyn Trunk,
+        blackboard: &Blackboard,
+        queue: &mut Vec<Item>,
+    ) -> Vec<String> {
         let mut accepted: Vec<(Item, String)> = Vec::new();
         let mut rest = Vec::new();
         {
             let mut g = self.inner.lock().unwrap();
-            let mut claimed: HashSet<String> = HashSet::new(); // lefts of CSWaits accepted in this batch
-            let mut batch_ids: HashSet<String> = HashSet::new(); // their identifiers
-            for it in batch {
+            let mut claimed: HashSet<String> = HashSet::new();
+            let mut batch_ids: HashSet<String> = HashSet::new();
+            for it in std::mem::take(queue) {
                 if it.first().and_then(Value::as_str) != Some("CSWait") {
                     rest.push(it);
                     continue;
                 }
                 let Some(raw) = it.get(1).and_then(Value::as_str) else {
-                    d.warn(&format!("malformed CSWait {}", Value::Array(it.clone())));
+                    this.core().log(
+                        Level::Warn,
+                        &format!("malformed CSWait {}", Value::Array(it.clone())),
+                    );
                     continue;
                 };
                 let (lefts, identifier) = parse_lefts(raw);
@@ -83,9 +94,10 @@ impl CsState {
                     .iter()
                     .any(|l| g.registry.contains_key(l) || claimed.contains(l))
                 {
-                    d.warn(&format!(
-                        "CSWait {identifier} overlaps a live CSWait, rejected"
-                    ));
+                    this.core().log(
+                        Level::Warn,
+                        &format!("left overlap caught, rejecting CSWait {identifier}"),
+                    );
                     continue;
                 } else {
                     claimed.extend(lefts.iter().cloned());
@@ -97,44 +109,47 @@ impl CsState {
                 *g.pending.entry(id.clone()).or_insert(0) += 1;
             }
         }
-        let mut expected = Vec::new();
+        *queue = rest;
+        let mut ids = Vec::new();
         for (it, id) in accepted {
-            if !d.dispatch_item(it) {
-                self.registered(&id); // never started: never waits
+            if let Err(e) = queue_do_dispatch(this, blackboard, &it) {
+                this.core().log(
+                    Level::Warn,
+                    &format!("failed dispatch {}: {e}", Value::Array(it)),
+                );
+                self.registered(&id); // never started: it will never register
             }
-            expected.push(id);
+            ids.push(id);
         }
-        (expected, rest)
+        ids
     }
 
     /// Whether any of these identifiers has a CSWait not yet waiting.
-    pub(crate) fn outstanding(&self, expected: &[String]) -> bool {
+    pub fn outstanding(&self, ids: &[String]) -> bool {
         let g = self.inner.lock().unwrap();
-        expected
-            .iter()
+        ids.iter()
             .any(|id| g.pending.get(id).copied().unwrap_or(0) > 0)
     }
 
-    /// The gate: dispatch the CSWaits, then wait until every accepted one is waiting.
-    pub(crate) fn gate(&self, d: &Dispatcher, batch: Vec<Item>) -> Vec<Item> {
-        handoff::at("gate");
-        let (expected, rest) = self.dispatch_waits(d, batch);
-        handoff::at("gate.wait");
-        // judged by pending counts, never by registration, which cleanup empties
+    /// Blocks until none of these identifiers has a CSWait not yet waiting.
+    pub(crate) fn wait_registered(&self, ids: &[String]) {
         let mut g = self.inner.lock().unwrap();
-        while expected
+        while ids
             .iter()
             .any(|id| g.pending.get(id).copied().unwrap_or(0) > 0)
         {
             g = self.changed.wait(g).unwrap();
         }
-        drop(g);
-        handoff::at("gate.open");
-        rest
+    }
+
+    /// Waits for a registration, or `timeout`.
+    pub(crate) fn wait_changed(&self, timeout: Duration) {
+        let g = self.inner.lock().unwrap();
+        let _ = self.changed.wait_timeout(g, timeout).unwrap();
     }
 
     /// Releases waiting CSWaits with [`CLEARED_STATUS`]: all, or those on left `key`'s semaphore.
-    pub(crate) fn clear(&self, key: Option<&str>) {
+    pub fn clear(&self, key: Option<&str>) {
         let sems: Vec<Arc<CompositeSemaphore>> = {
             let g = self.inner.lock().unwrap();
             let mut seen = HashSet::new();
@@ -150,21 +165,82 @@ impl CsState {
         }
     }
 
-    pub(crate) fn semaphore(&self, left: &str) -> Option<Arc<CompositeSemaphore>> {
+    /// The composite semaphore registered for `left`, if any.
+    pub fn semaphore(&self, left: &str) -> Option<Arc<CompositeSemaphore>> {
         self.inner.lock().unwrap().registry.get(left).cloned()
     }
 }
 
-fn cs_of(env: &Env) -> Result<Arc<CsState>> {
-    env.dispatcher()
-        .cs_state()
-        .ok_or_else(|| "this dispatcher has no CS (build it with .cs())".into())
+// ---------------------------------------------------------------------------
+// CSBQCVED
+
+/// The CS level (spec trunk.md#csbqcved): the reference's
+/// `CSBQCVED(blackboard, name)`. Registers `CSWait` and `CSRelease` on the
+/// blackboard if they are not there.
+pub struct CSBQCVED {
+    queue: BlackboardQueueCVED,
+    cs: Arc<CsState>,
+}
+
+impl CSBQCVED {
+    pub fn new(blackboard: Arc<Blackboard>, name: &str) -> Self {
+        let cs = blackboard.get_or_insert(VOLATILE_KEY, CsState::default);
+        if !blackboard.contains("CSWait") {
+            blackboard.register::<CSWait>("CSWait");
+        }
+        if !blackboard.contains("CSRelease") {
+            blackboard.register::<CSRelease>("CSRelease");
+        }
+        CSBQCVED {
+            queue: BlackboardQueueCVED::new(blackboard, name),
+            cs,
+        }
+    }
+}
+
+impl Trunk for CSBQCVED {
+    fn base(&self) -> &dyn Trunk {
+        &self.queue
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn cs_state(&self) -> Option<Arc<CsState>> {
+        Some(self.cs.clone())
+    }
+
+    /// The CS gate: this cycle's CSWaits dispatch first, and the rest of the
+    /// queue waits until every accepted one is waiting on its semaphore.
+    fn prior_cb(&self, blackboard: &Blackboard, queue: &mut Vec<Item>) -> bool {
+        handoff::at("gate");
+        let ids = self
+            .cs
+            .dispatch_cs_waits(&*self.core().this(), blackboard, queue);
+        handoff::at("gate.wait");
+        self.cs.wait_registered(&ids);
+        handoff::at("gate.open");
+        true
+    }
+
+    fn clear_cs_waits(&self, _: &Blackboard, key: Option<&str>) {
+        self.cs.clear(key);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSWait and CSRelease
+
+fn cs_of(ed: &dyn Trunk) -> Result<Arc<CsState>> {
+    ed.cs_state()
+        .ok_or_else(|| "this dispatch has no CS (a CSBQCVED level)".into())
 }
 
 /// Holds a pending item until every one of its lefts has been released
 /// (spec cs.md#cswait). Item: `["CSWait", lefts, requester, <pending item...>]`.
-#[derive(Default)]
-pub(crate) struct CSWait {
+pub struct CSWait {
+    event_id: u32,
     lefts: Vec<String>,
     identifier: String,
     sem: Option<Arc<CompositeSemaphore>>,
@@ -172,8 +248,27 @@ pub(crate) struct CSWait {
     cleaned: bool,
 }
 
+impl EventType for CSWait {
+    fn new(event_id: u32, _: Arc<Blackboard>) -> Self {
+        CSWait {
+            event_id,
+            lefts: Vec::new(),
+            identifier: String::new(),
+            sem: None,
+            status: None,
+            cleaned: false,
+        }
+    }
+}
+
 impl CSWait {
-    fn wait(&mut self, env: &Env, args: &[Value], s: &CsState, signal: &dyn Fn()) -> Result<()> {
+    fn wait(
+        &mut self,
+        ed: &dyn Trunk,
+        args: &[Value],
+        s: &CsState,
+        signal: &dyn Fn(),
+    ) -> Result<()> {
         if args.len() < 2 {
             return Err("CSWait: want lefts, requester, pending item".into());
         }
@@ -207,21 +302,21 @@ impl CSWait {
                 Ok(())
             }
             Err(e) => {
-                self.cleanup(env);
+                self.cleanup(ed);
                 Err(e.into())
             }
         }
     }
 
     /// Gives back this CSWait's share (once); the last user removes the registration.
-    fn cleanup(&mut self, env: &Env) {
+    fn cleanup(&mut self, ed: &dyn Trunk) {
         if self.cleaned {
             return;
         }
         let Some(sem) = self.sem.clone() else { return };
         self.cleaned = true;
         handoff::at("cswait.cleanup");
-        let Ok(s) = cs_of(env) else { return };
+        let Ok(s) = cs_of(ed) else { return };
         let mut g = s.inner.lock().unwrap();
         let key = Arc::as_ptr(&sem) as usize;
         let users = g.users.get_mut(&key).map(|n| {
@@ -248,45 +343,62 @@ impl CSWait {
 }
 
 impl Event for CSWait {
-    fn dispatch(&mut self, env: &Env, args: &[Value]) -> Result<()> {
-        let s = cs_of(env)?;
+    fn get_id(&self) -> u32 {
+        self.event_id
+    }
+
+    fn dispatch(&mut self, ed: &dyn Trunk, args: &[Value]) -> Result<Option<f64>> {
+        let s = cs_of(ed)?;
         if let Some(raw) = args.first().and_then(Value::as_str) {
             (self.lefts, self.identifier) = parse_lefts(raw);
         }
-        let signalled = Cell::new(false);
-        let d = env.dispatcher().clone();
+        let signalled = std::cell::Cell::new(false);
         let ident = self.identifier.clone();
         let signal = || {
             if !signalled.replace(true) {
                 s.registered(&ident);
-                d.wake();
+                if let Some(q) = ed.queue_level() {
+                    q.notify();
+                }
             }
         };
         let res = if self.lefts.is_empty() {
             Err("CSWait: lefts is not a string".into())
         } else {
-            self.wait(env, args, &s, &signal)
+            self.wait(ed, args, &s, &signal)
         };
         signal(); // however dispatch ends, the gate must not wait for it
-        res
+        res.map(|_| None)
     }
 
-    fn finish(&mut self, env: &Env, args: &[Value]) -> Result<()> {
-        self.cleanup(env);
+    fn finish(&mut self, ed: &dyn Trunk, args: &[Value]) -> Result<()> {
+        self.cleanup(ed);
         if self.status.as_ref().and_then(Value::as_i64) == Some(CLEARED_STATUS) {
             return Ok(());
         }
-        env.enqueue([args[2..].to_vec()]);
+        ed.enqueue([args[2..].to_vec()]);
         Ok(())
     }
 }
 
 /// Releases lefts (spec cs.md#csrelease). Item: `["CSRelease", lefts, <unused>, status]`.
-pub(crate) struct CSRelease;
+pub struct CSRelease {
+    event_id: u32,
+}
+
+impl EventType for CSRelease {
+    fn new(event_id: u32, _: Arc<Blackboard>) -> Self {
+        CSRelease { event_id }
+    }
+}
 
 impl Event for CSRelease {
-    fn dispatch(&mut self, env: &Env, args: &[Value]) -> Result<()> {
-        let s = cs_of(env)?;
+    fn get_id(&self) -> u32 {
+        self.event_id
+    }
+
+    fn dispatch(&mut self, ed: &dyn Trunk, args: &[Value]) -> Result<Option<f64>> {
+        let s = cs_of(ed)?;
         if args.len() != 3 {
             return Err(format!("CSRelease: want 3 arguments, got {}", args.len()).into());
         }
@@ -303,10 +415,10 @@ impl Event for CSRelease {
                 sem.release_now(l, Some(status.clone()));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    fn finish(&mut self, _env: &Env, _args: &[Value]) -> Result<()> {
+    fn finish(&mut self, _: &dyn Trunk, _: &[Value]) -> Result<()> {
         Ok(())
     }
 }

@@ -2,19 +2,26 @@
 #![forbid(unsafe_code)]
 
 mod cs;
-mod dispatcher;
 mod event;
 mod recording;
 mod semaphore;
+mod sim;
+mod trunk;
 
-pub use cs::{parse_lefts, CLEARED_STATUS};
-pub use dispatcher::{Builder, Dispatcher, DispatcherRef, StepWorld, MAX_EVENT_ID};
+pub use cs::{parse_lefts, CSRelease, CSWait, CsState, CLEARED_STATUS, CSBQCVED, VOLATILE_KEY};
 pub use event::{
-    deserializers, handoff, loggers, Blackboard, Deserializer, Env, Error, Event, Item, Level,
-    Logger, Notes, RecordingEvent, Registry, Result, SPEC_VERSION,
+    handoff, loggers, recording_deserialize, Blackboard, Error, Event, EventType, EventTypeEntry,
+    Item, Level, Logger, Notes, Preempt, RecordingEvent, Result, SPEC_VERSION,
 };
-pub use recording::{RecordingLog, PREEMPTED, RECORDINGS_KEY};
+pub use recording::{
+    RecordingLog, SimClockRecordingDispatch, WallClockRecordingDispatch, PREEMPTED, RECORDINGS_KEY,
+};
 pub use semaphore::{CompositeSemaphore, RightWaitingError, ROLLOVER};
+pub use sim::{Scheduled, SimClockCSBQCVED};
+pub use trunk::{
+    bind, queue_do_dispatch, BlackboardQueueCVED, DispatchRef, EventDispatch, Trunk, TrunkExt,
+    MAX_EVENT_ID,
+};
 
 /// Re-exported so items can be built without a direct dependency.
 pub use serde_json;
